@@ -662,7 +662,7 @@ int hurra_kb_mask(hurra_client_t *c, uint8_t hid, uint8_t state) {
 int hurra_kb_string(hurra_client_t *c, const char *s) {
     if (!s) return -1;
     size_t n = strlen(s);
-    if (n > 240) n = 240;        /* spec §3: max 240 chars */
+    if (n > 240) n = 240;        /* firmware drops KB_STRING > 240 bytes */
     return send_oneway(c, HURRA_TYPE_KB_STRING, (const uint8_t *)s, (uint16_t)n);
 }
 int hurra_kb_multidown(hurra_client_t *c, const uint8_t *keys, size_t n) {

@@ -1,8 +1,8 @@
 /*
  * tf_config.h — TinyFrame configuration for the Hurra host adapter.
  *
- * Must stay in sync with imxrtnsy/src/TF_Config.h. Discrepancies between the
- * two ends will produce silent framing failures.  See spec §2.
+ * Must stay in sync with the firmware's src/TF_Config.h (Hurra-v2, Hurra-v3).
+ * Discrepancies between the two ends will produce silent framing failures.
  */
 #pragma once
 
