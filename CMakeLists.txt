@@ -48,6 +48,7 @@ set(BRIDGE_SOURCES
     src/bridge.c
     src/selector.c
     src/ferrum_parser.c
+    src/motion_history.c
     src/input_core.c
     src/frontend_vcom.c
     src/frontend_kmbox.c
@@ -66,6 +67,10 @@ endif()
 
 # Shared Ferrum ASCII parser (same library the Hurra firmware uses).
 add_subdirectory(vendor/ferrum-parser EXCLUDE_FROM_ALL)
+# Room for a full 240-frame mouse_proxy.modify() line (about 8 KB). The value
+# must match in the library and in every file that includes ferrum_parse.h,
+# hence PUBLIC.
+target_compile_definitions(ferrum_parser PUBLIC FERRUM_LINE_MAX=8192)
 
 add_executable(hurra-bridge ${BRIDGE_SOURCES})
 target_link_libraries(hurra-bridge PRIVATE hurra ferrum_parser)
@@ -101,12 +106,26 @@ add_executable(serial_enum_test tests/serial_enum_test.c src/serial_enum.c)
 target_include_directories(serial_enum_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 add_test(NAME serial_enum COMMAND serial_enum_test)
 
-# Ferrum Software-API wire framing: verbatim echo, ">>> " prompt, async
-# callback format, NUL-safe button byte, case-insensitive bool (ferrumSpec.md).
+# Ferrum Software API session: exact output bytes for echo on/off, invalid
+# lines, ';' lines, callbacks and every command the session forwards
+# (spec https://docs.xferrum.dev/print.html).
 add_executable(ferrum_framing_test tests/ferrum_framing_test.c src/ferrum_parser.c)
 target_include_directories(ferrum_framing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_link_libraries(ferrum_framing_test PRIVATE ferrum_parser)
 add_test(NAME ferrum_framing COMMAND ferrum_framing_test)
+
+# VCOM front end wiring (Ferrum command -> Hurra client / sink), with the
+# virtual port, Hurra client and clock faked in the test file.
+add_executable(ferrum_vcom_test
+    tests/ferrum_vcom_test.c
+    src/frontend_vcom.c
+    src/ferrum_parser.c
+    src/motion_history.c)
+target_include_directories(ferrum_vcom_test
+    PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_compile_definitions(ferrum_vcom_test PRIVATE MOTION_HISTORY_EXTERNAL_CLOCK)
+target_link_libraries(ferrum_vcom_test PRIVATE ferrum_parser)
+add_test(NAME ferrum_vcom COMMAND ferrum_vcom_test)
 
 if(NOT WIN32)
     add_executable(kmbox_loopback_test
