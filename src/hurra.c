@@ -757,6 +757,16 @@ int hurra_cb_keys(hurra_client_t *c, uint8_t enable) {
     uint8_t p[1] = { enable ? 1 : 0 };
     return send_oneway(c, HURRA_TYPE_CB_KEYS, p, sizeof(p));
 }
+int hurra_cb_phys(hurra_client_t *c, uint8_t enable) {
+    uint8_t p[1] = { enable ? 1 : 0 };
+    return send_oneway(c, HURRA_TYPE_CB_PHYS, p, sizeof(p));
+}
+
+int hurra_phys_mask(hurra_client_t *c, uint8_t domain, uint8_t code,
+                    uint8_t enable) {
+    uint8_t p[3] = { domain, code, enable ? 1 : 0 };
+    return send_oneway(c, HURRA_TYPE_PHYS_MASK, p, sizeof(p));
+}
 
 int hurra_on_telemetry(hurra_client_t *c, uint8_t type,
                        hurra_telemetry_cb handler, void *user) {

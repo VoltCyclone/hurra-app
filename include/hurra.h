@@ -154,6 +154,31 @@ int hurra_cb_buttons (hurra_client_t *c, uint8_t enable);
 int hurra_cb_axes    (hurra_client_t *c, uint8_t enable);
 int hurra_cb_keys    (hurra_client_t *c, uint8_t enable);
 
+/* Physical-only telemetry (CB_PHYS). When enabled the firmware sends
+ * TLM_PHYS_AXIS (int16 dx, int16 dy, int8 wheel), TLM_PHYS_BUTTONS (uint8
+ * bitmap) and TLM_PHYS_KB (modifier, reserved, keys[6]) for every physical
+ * report, with the values from before any mask/lock is applied. Oneway. */
+int hurra_cb_phys    (hurra_client_t *c, uint8_t enable);
+
+/* ── Physical input mask ─────────────────────────────────────────────────── */
+
+/* PHYS_MASK: stop physical input from reaching the output PC. Oneway, no
+ * readback. domain HURRA_MASK_MOUSE takes a HURRA_MASK_* code; domain
+ * HURRA_MASK_KEY takes a HID key code; HURRA_MASK_ALL clears every mask. */
+#define HURRA_MASK_MOUSE 0x00
+#define HURRA_MASK_KEY   0x01
+#define HURRA_MASK_ALL   0xFF
+#define HURRA_MASK_ML    0   /* left button   */
+#define HURRA_MASK_MR    1   /* right button  */
+#define HURRA_MASK_MM    2   /* middle button */
+#define HURRA_MASK_MS1   3   /* side 1        */
+#define HURRA_MASK_MS2   4   /* side 2        */
+#define HURRA_MASK_MX    5   /* x axis        */
+#define HURRA_MASK_MY    6   /* y axis        */
+#define HURRA_MASK_WHEEL 7   /* scroll wheel  */
+int hurra_phys_mask  (hurra_client_t *c, uint8_t domain, uint8_t code,
+                      uint8_t enable);
+
 /* Subscribe a callback for a TLM_* type. One callback per type slot.
  * Passing handler=NULL unsubscribes.
  */
