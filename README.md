@@ -64,6 +64,10 @@ support; they are not emulated on the host.
 
 ## Build
 
+Clone with `--recursive`, or run `git submodule update --init`. The Ferrum ASCII
+parser is the shared [`ferrum-parser`](https://github.com/VoltCyclone/ferrum-parser)
+library in `vendor/ferrum-parser`, the same code the Hurra firmware uses.
+
 ```bash
 cmake -S . -B build
 cmake --build build

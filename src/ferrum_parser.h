@@ -1,7 +1,8 @@
 /*
- * ferrum_parser.h — host-side port of the iMXRT Ferrum ASCII parser.
+ * ferrum_parser.h — host-side Ferrum ASCII front end.
  *
- * Identical wire surface to imxrtnsy/src/ferrum.c:
+ * Parsing is the shared ferrum-parser library (vendor/ferrum-parser), the
+ * same code as the Hurra firmware, so the wire surface is identical:
  *   km.<name>(<args>)\r\n   or   m(x, y)\r\n
  *   replies are emitted on the same channel as bare text per ferrum
  *   conventions (e.g. "0\r\n", "1\r\n", "(x, y)\r\n").

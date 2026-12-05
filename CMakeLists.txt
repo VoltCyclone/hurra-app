@@ -64,8 +64,11 @@ else()
     list(APPEND BRIDGE_SOURCES src/serial_enum_stub.c)
 endif()
 
+# Shared Ferrum ASCII parser (same library the Hurra firmware uses).
+add_subdirectory(vendor/ferrum-parser EXCLUDE_FROM_ALL)
+
 add_executable(hurra-bridge ${BRIDGE_SOURCES})
-target_link_libraries(hurra-bridge PRIVATE hurra)
+target_link_libraries(hurra-bridge PRIVATE hurra ferrum_parser)
 target_include_directories(hurra-bridge
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CMAKE_CURRENT_SOURCE_DIR}/src
@@ -102,6 +105,7 @@ add_test(NAME serial_enum COMMAND serial_enum_test)
 # callback format, NUL-safe button byte, case-insensitive bool (ferrumSpec.md).
 add_executable(ferrum_framing_test tests/ferrum_framing_test.c src/ferrum_parser.c)
 target_include_directories(ferrum_framing_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_link_libraries(ferrum_framing_test PRIVATE ferrum_parser)
 add_test(NAME ferrum_framing COMMAND ferrum_framing_test)
 
 if(NOT WIN32)
