@@ -129,11 +129,16 @@ int hurra_kb_multipress (hurra_client_t *c, const uint8_t *keys, size_t n);
  * If state_inout is NULL → unsupported (always pass a pointer; behavior is
  *   set when *state_inout ≥ 0, get when *state_inout < 0).
  * On get, *state_inout is overwritten with the firmware-reported value.
+ * Uses the LOCK_* frames, which only Hurra-v3 handles (Hurra-v2 removed
+ * them). hurra_phys_mask() works on both and also covers the wheel.
  */
 int hurra_lock(hurra_client_t *c, const char *name, int *state_inout,
                int timeout_ms);
 
-/* catch_xy: blocks for dur_ms + 1000 ms waiting for the deferred reply. */
+/* catch_xy: the firmware accumulates input over the NEXT dur_ms and then
+ * replies, so this blocks for dur_ms + 1000 ms. Ferrum's km.catch_xy wants
+ * the LAST dur_ms at once; the VCOM front end builds that from
+ * hurra_cb_phys() telemetry instead of calling this. */
 int hurra_catch_xy(hurra_client_t *c, uint16_t dur_ms,
                    int32_t *dx_accum, int32_t *dy_accum);
 

@@ -166,28 +166,75 @@ numeric suffix ≥10 or a non-`COMx` form like `CNCA0`).
 
 ## Ferrum surface (handled by the bridge)
 
-The bridge implements every command in the firmware's Ferrum parser
-(`Hurra-v2/src/ferrum.c`):
+The virtual port speaks the Ferrum **Software API**
+([spec](https://docs.xferrum.dev/print.html)). Parsing and reply formats come
+from the shared `ferrum-parser` library (v0.3.0); `src/ferrum_parser.c` adds
+the session rules and `src/frontend_vcom.c` maps commands onto the device.
 
-* Mouse: `km.move`, `m(x,y)`, `km.left/right/middle/side1/side2` (get + set),
-  `km.click`, `km.wheel`, `km.catch_xy`.
-* Locks: `km.lock_ml`, `km.lock_mr`, `km.lock_mm`, `km.lock_ms1`,
-  `km.lock_ms2`, `km.lock_mx`, `km.lock_my` (get + set).
-* Keyboard: `km.down`, `km.up`, `km.press`, `km.multidown`, `km.multiup`,
-  `km.multipress`, `km.isdown`, `km.mask`.
-* Init / version / baud: `km.init`, `km.version`, `km.baud`.
-* Telemetry callbacks: `km.buttons`, `km.axes`, `km.keys`.
+### Output
 
-Reply formats match `ferrum.c` byte-for-byte (`0\r\n`, `1\r\n`,
-`(x, y)\r\n`, `km.<bitmap_byte>\r\n`, `Axes(dx, dy, scroll)\r\n`,
-`Keys(k1, k2, ...)\r\n`, `kmbox: Ferrum\r\n`).
+* Echo is **on** by default. For each valid line the bridge sends the line
+  as received, `\r\n`, the result (if any), then the prompt `>>> `.
+* A line with invalid syntax (unbalanced brackets, text after the closing
+  `)`, or any invalid part of a `;` line) gets **no output** and has no
+  effect. Blank lines get no output.
+* An unknown command, or a known one with arguments it does not accept, is
+  echoed with a prompt but does nothing.
+* `km.echo(0)` turns echo off at once, so its own line is not echoed; after
+  that only results are sent (`1\r\n`). `km.echo(1)` turns it back on, and
+  its line is echoed. `km.echo()` reads the state.
+* On a `;` line every command runs in order and only the result of the
+  last command that produced one is sent.
+* Callback lines (`km.<byte>`, `Axes(...)`, `Keys(...)`, ...) always end in
+  `\r\n>>> `, even with echo off. One raised while a line is running is
+  sent after that line's prompt.
+
+### Commands and what the device does with them
+
+| Commands | On Hurra |
+|---|---|
+| `km.version`, `ferrum.version` | `kmbox: Ferrum` / `v2.0.5`; `km.version` also re-probes the firmware |
+| `km.move`, `m`, `km.left/right/middle/side1/side2`, `km.click`, `km.wheel` | Sent to the firmware |
+| `km.lock_ml/mr/mm/ms1/ms2/mx/my/mw` | Physical-input mask (`PHYS_MASK`); state kept on the host for readback |
+| `km.lock_mx+/-`, `lock_my+/-`, `lock_mw+/-` | Not supported by the device: setting does nothing; reading returns the whole-axis lock |
+| `km.catch_xy([ms], [include_sw])` | Default 1000 ms. Replies at once with the input summed over the **last** `ms`: physical motion from the device's physical-input stream, plus moves the bridge sent when `include_sw` |
+| `km.buttons`, `km.axes`, `km.keys` | Physical input from the device's physical-input stream (`CB_PHYS`), change-only for buttons and keys; modifiers appear as keys 224 to 231 |
+| `km.down/up/press/multidown/multiup/multipress`, `km.isdown`, `km.mask`, `km.init` | Sent to the firmware. `km.isdown()` with no or an unknown key replies 0. Key masks are kept on the host for readback. `km.init` puts the mouse locks back, because the firmware's INIT also clears them |
+| `km.has_mouse`, `km.has_keyboard` / `km.has_controller` | 1 / 0 |
+| `km.echo` | Handled by the bridge |
+| `ferrum.move_multiplier` | Applied by the bridge to `km.move`, keeping the remainder |
+| `ferrum.mouse_rendering`, `no_baseline_frame`, `no_button_release` | Stored and read back; no effect on the device |
+| `ferrum.settings_locked` | 0 |
+| `km.human` | Hurra extension: humanization level 0 to 3 |
+
+Not available through the Hurra protocol. Each of these gets the reply the
+spec gives when the feature or device is missing:
+
+* `km.scale_mx/my/mw[+|-]`: setting does nothing; reading returns `1.0`.
+* `device.VID()` / `device.PID()`: the defaults `VID=046d` / `PID=c53f`.
+* `km.controller`, `km.controller_axes`, `km.controller_buttons`: no
+  controller. Reading gives `(0, 0, 0, 0, 0, 0, 0)`, overrides do nothing,
+  and the callbacks can be turned on but never fire.
+* `ferrum.output`: stays `0` because the device does not report output
+  frames.
+* `ferrum.serial_mouse/keyboard/controller[_reset]`: reading sends no reply
+  (no device of that type); setting and resetting do nothing.
+* `mouse_proxy.start/modify/stop` do nothing. `mouse_proxy.fetch()` returns
+  `[  ]`.
+* `km.baud` is a Legacy API command and is not in the Software API. It is
+  echoed and does nothing.
 
 ### Limitations
 
-* `km.baud(n)` instructs the firmware to switch baud but does **not** change
-  the bridge's host-side serial link, so the two desync until you restart the
-  bridge at the new rate. (The firmware auto-resets to its boot-default baud
-  after extended RX idle, so a stale bump self-heals on reconnect.)
+* The spec turns echo back on, and `ferrum.output` off, when the client
+  closes the port. The PTY and com0com back ends cannot see a client close,
+  so this does not happen. `ferrum_parser_port_closed()` is there for a
+  transport that can.
+* Settings (`ferrum.*` tweaks, lock and mask state) are held in memory for
+  the life of the bridge and are not saved.
+* `km.catch_xy` and the input callbacks need firmware that sends physical
+  telemetry (`CB_PHYS`, in Hurra-v2 and Hurra-v3). On older firmware,
+  catch_xy counts only software moves and the callbacks stay silent.
 
 ## Library (advanced)
 
