@@ -662,7 +662,7 @@ int hurra_kb_mask(hurra_client_t *c, uint8_t hid, uint8_t state) {
 int hurra_kb_string(hurra_client_t *c, const char *s) {
     if (!s) return -1;
     size_t n = strlen(s);
-    if (n > 240) n = 240;        /* spec §3: max 240 chars */
+    if (n > 240) n = 240;        /* firmware drops KB_STRING > 240 bytes */
     return send_oneway(c, HURRA_TYPE_KB_STRING, (const uint8_t *)s, (uint16_t)n);
 }
 int hurra_kb_multidown(hurra_client_t *c, const uint8_t *keys, size_t n) {
@@ -756,6 +756,16 @@ int hurra_cb_axes(hurra_client_t *c, uint8_t enable) {
 int hurra_cb_keys(hurra_client_t *c, uint8_t enable) {
     uint8_t p[1] = { enable ? 1 : 0 };
     return send_oneway(c, HURRA_TYPE_CB_KEYS, p, sizeof(p));
+}
+int hurra_cb_phys(hurra_client_t *c, uint8_t enable) {
+    uint8_t p[1] = { enable ? 1 : 0 };
+    return send_oneway(c, HURRA_TYPE_CB_PHYS, p, sizeof(p));
+}
+
+int hurra_phys_mask(hurra_client_t *c, uint8_t domain, uint8_t code,
+                    uint8_t enable) {
+    uint8_t p[3] = { domain, code, enable ? 1 : 0 };
+    return send_oneway(c, HURRA_TYPE_PHYS_MASK, p, sizeof(p));
 }
 
 int hurra_on_telemetry(hurra_client_t *c, uint8_t type,

@@ -1,19 +1,18 @@
 /*
- * frontend_vcom.c — VCOM (PTY/com0com) frontend: Ferrum ASCII over virtual port.
+ * frontend_vcom.c — VCOM (PTY/com0com) frontend: Ferrum Software API over a
+ * virtual serial port.
  *
- * Extracted from bridge.c: all ferrum callbacks, telemetry handlers, and the
- * vp_write_all/writer_for_emit adapter, now wired to an input_sink_t for the
- * move/button/wheel hot path and calling hurra directly for everything else.
+ * The session (ferrum_parser.c) handles syntax, echo, prompts and reply text;
+ * this file maps each command onto the input sink (move/button/wheel hot
+ * path) or the Hurra client, and turns the firmware's physical-input
+ * telemetry into Ferrum callbacks and km.catch_xy history.
  *
- * Behaviour is intentionally byte-identical to the original bridge.c code;
- * only the context struct (bridge_t → vcom_t) and two UI helpers (status_clear,
- * blog → fprintf(stderr,...)) differ.
- *
- * Intentionally dropped from this frontend (bridge-level concerns):
- *   - __diag__ side-channel  (bridge stats not available here)
- *   - probe_calls/probe_ok/probe_fail counters (bridge-level stats)
- *   - ferrum_lines_in / ferrum_moves / hurra_rx_bytes counters (bridge stats)
- * All of the above remain in bridge.c.
+ * Commands the Hurra protocol cannot carry are left to the session's
+ * defaults, which reply as the spec does for a missing feature: scales read
+ * 1.0, directional locks follow the whole-axis lock, controller reads zeros,
+ * device.VID/PID give 046d/c53f, ferrum.output stays 0, ferrum.serial_*
+ * give no reply, mouse_proxy.fetch() gives "[  ]". km.baud is Legacy API
+ * only and does nothing here.
  */
 
 #include "frontend_vcom.h"
@@ -21,6 +20,7 @@
 #include "virtual_port.h"
 #include "hurra.h"
 #include "hurra_types.h"
+#include "motion_history.h"
 
 #include <errno.h>
 #include <stdbool.h>
@@ -32,20 +32,32 @@
 /* ── VCOM implementation state ─────────────────────────────────────────── */
 
 typedef struct {
-    vp_port_t       *vp;
-    ferrum_parser_t *parser;
-    input_sink_t    *sink;
-    hurra_client_t  *hc;
-    int              timeout_ms;
+    vp_port_t        *vp;
+    ferrum_session_t *parser;
+    input_sink_t     *sink;
+    hurra_client_t   *hc;
+    int               timeout_ms;
 
     /* Optional host health hook, fired on each `version` re-probe. */
-    vcom_health_cb   health_cb;
-    void            *health_user;
+    vcom_health_cb    health_cb;
+    void             *health_user;
 
-    /* Per-callback local enable state (ferrum semantics: readable). */
-    bool cb_buttons_enabled;
-    bool cb_axes_enabled;
-    bool cb_keys_enabled;
+    /* Host copies of state the firmware cannot read back. PHYS_MASK has no
+     * getter, and KB_MASK has none either. */
+    uint8_t  mouse_locks;        /* bit per ferrum_lock_t (ML..MW) */
+    uint8_t  key_masks[32];      /* bit per HID key */
+
+    /* Last physical state seen on the CB_PHYS stream, for change-only
+     * button and key callbacks. */
+    uint8_t  phys_buttons;
+    uint8_t  phys_keys[32];      /* bit per HID key, modifiers as 224..231 */
+
+    /* km.catch_xy history: physical (CB_PHYS) and software (our moves). */
+    motion_history_t hist;
+
+    /* API Tweaks (ferrum.*), in memory for the life of the bridge. */
+    uint32_t tweak[4];
+    int64_t  carry_x, carry_y;   /* move-multiplier remainders, millionths */
 } vcom_t;
 
 /* ── Write helpers ─────────────────────────────────────────────────────── */
@@ -61,64 +73,106 @@ static void vcom_write_all(vp_port_t *vp, const uint8_t *buf, size_t n) {
     }
 }
 
-/* Writer adapter for the ferrum_emit_* helpers. */
+/* Session writer: all Ferrum output (echo, results, prompts, callbacks). */
 static void vcom_write(const uint8_t *buf, size_t n, void *user) {
     vcom_t *v = (vcom_t *)user;
     vcom_write_all(v->vp, buf, n);
 }
 
-/* ── Helper: map ferrum button-mask bit → hurra button index ───────────── */
+/* ── Helpers ───────────────────────────────────────────────────────────── */
 
 static int btn_index_for_mask(uint8_t mask) {
     switch (mask) {
-        case 0x01: return 0;
-        case 0x02: return 1;
-        case 0x04: return 2;
-        case 0x08: return 3;
-        case 0x10: return 4;
-        default:   return -1;
+        case FERRUM_BTN_LEFT:   return 0;
+        case FERRUM_BTN_RIGHT:  return 1;
+        case FERRUM_BTN_MIDDLE: return 2;
+        case FERRUM_BTN_SIDE1:  return 3;
+        case FERRUM_BTN_SIDE2:  return 4;
+        default:                return -1;
     }
 }
 
-/* ── Telemetry handlers (Hurra → Ferrum text) ──────────────────────────── */
+static bool bit_get(const uint8_t *set, uint8_t k) {
+    return (set[k >> 3] >> (k & 7)) & 1u;
+}
+static void bit_put(uint8_t *set, uint8_t k, bool on) {
+    if (on) set[k >> 3] |= (uint8_t)(1u << (k & 7));
+    else    set[k >> 3] &= (uint8_t)~(1u << (k & 7));
+}
 
-static void fv_tlm_buttons(uint8_t type, const uint8_t *data,
+/* ferrum_lock_t ML..MW line up with the firmware PHYS_MASK mouse codes. */
+static uint8_t mask_code_for_lock(ferrum_lock_t which) {
+    switch (which) {
+        case FERRUM_LOCK_ML:  return HURRA_MASK_ML;
+        case FERRUM_LOCK_MR:  return HURRA_MASK_MR;
+        case FERRUM_LOCK_MM:  return HURRA_MASK_MM;
+        case FERRUM_LOCK_MS1: return HURRA_MASK_MS1;
+        case FERRUM_LOCK_MS2: return HURRA_MASK_MS2;
+        case FERRUM_LOCK_MX:  return HURRA_MASK_MX;
+        case FERRUM_LOCK_MY:  return HURRA_MASK_MY;
+        default:              return HURRA_MASK_WHEEL;
+    }
+}
+
+/* ── Telemetry handlers (Hurra physical stream → Ferrum callbacks) ─────── */
+
+/* TLM_PHYS_AXIS: int16 dx | int16 dy | int8 wheel, little-endian, the
+ * mouse's own input before locks. Feeds km.catch_xy and km.axes. */
+static void fv_tlm_phys_axis(uint8_t type, const uint8_t *data,
+                             uint16_t len, void *user) {
+    (void)type;
+    vcom_t *v = (vcom_t *)user;
+    if (len < 5) return;
+    int16_t dx = (int16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
+    int16_t dy = (int16_t)((uint16_t)data[2] | ((uint16_t)data[3] << 8));
+    int8_t  w  = (int8_t)data[4];
+    if (dx || dy)
+        motion_history_add(&v->hist, motion_history_now_ms(), dx, dy, false);
+    if (dx || dy || w)
+        ferrum_parser_send_axes(v->parser, dx, dy, w);
+}
+
+/* TLM_PHYS_BUTTONS: uint8 bitmap, sent with every report; km.buttons only
+ * reports changes. */
+static void fv_tlm_phys_buttons(uint8_t type, const uint8_t *data,
+                                uint16_t len, void *user) {
+    (void)type;
+    vcom_t *v = (vcom_t *)user;
+    if (len < 1 || data[0] == v->phys_buttons) return;
+    v->phys_buttons = data[0];
+    ferrum_parser_send_buttons(v->parser, data[0]);
+}
+
+/* TLM_PHYS_KB: modifier | reserved | keys[6]. Modifier bits are reported as
+ * key codes 224..231, as in the spec's key table; codes 1..3 are HID error
+ * codes, not keys. */
+static void fv_tlm_phys_kb(uint8_t type, const uint8_t *data,
                            uint16_t len, void *user) {
     (void)type;
     vcom_t *v = (vcom_t *)user;
-    if (!v->cb_buttons_enabled || len < 1) return;
-    ferrum_emit_buttons_cb(vcom_write, v, data[0]);
-}
-
-static void fv_tlm_axis(uint8_t type, const uint8_t *data,
-                        uint16_t len, void *user) {
-    (void)type;
-    vcom_t *v = (vcom_t *)user;
-    if (!v->cb_axes_enabled || len < 5) return;
-    /* TLM_AXIS payload: int16 dx | int16 dy | int8 scroll, little-endian. */
-    int16_t dx = (int16_t)((uint16_t)data[0] | ((uint16_t)data[1] << 8));
-    int16_t dy = (int16_t)((uint16_t)data[2] | ((uint16_t)data[3] << 8));
-    int8_t  sc = (int8_t)data[4];
-    ferrum_emit_axes_cb(vcom_write, v, dx, dy, sc);
-}
-
-static void fv_tlm_kb(uint8_t type, const uint8_t *data,
-                      uint16_t len, void *user) {
-    (void)type;
-    vcom_t *v = (vcom_t *)user;
-    if (!v->cb_keys_enabled) return;
-    uint8_t keys[6] = {0};
-    size_t n = len < 6 ? len : 6;
-    memcpy(keys, data, n);
-    ferrum_emit_keys_cb(vcom_write, v, keys);
+    if (len < 8) return;
+    uint8_t set[32] = {0};
+    uint8_t list[14];
+    size_t  n = 0;
+    for (int b = 0; b < 8; b++)
+        if (data[0] & (1u << b)) {
+            list[n++] = (uint8_t)(224 + b);
+            bit_put(set, (uint8_t)(224 + b), true);
+        }
+    for (int i = 2; i < 8; i++)
+        if (data[i] >= 4) {
+            list[n++] = data[i];
+            bit_put(set, data[i], true);
+        }
+    if (memcmp(set, v->phys_keys, sizeof set) == 0) return;
+    memcpy(v->phys_keys, set, sizeof set);
+    ferrum_parser_send_keys(v->parser, list, n);
 }
 
 /* ── Ferrum callbacks → sink / hurra calls ─────────────────────────────── */
 
-/* Version: probe firmware and emit canonical Ferrum version text.
- * status_clear() is dropped (bridge-only UI); blog() → fprintf(stderr,...).
- * The probe result is reported to the host via health_cb so link health stays
- * fresh; the probe_* counters themselves remain bridge-level state. */
+/* km.version(): probe firmware so link health stays fresh; the session
+ * replies "kmbox: Ferrum". */
 static void fv_version(void *user) {
     vcom_t *v = (vcom_t *)user;
     char tmp[64] = {0};
@@ -130,16 +184,34 @@ static void fv_version(void *user) {
     }
     fflush(stderr);
     if (v->health_cb) v->health_cb(v->health_user, rc == 0);
-    ferrum_emit_version_text(vcom_write, v);
 }
 
-/* Move: route through sink (sink handles clamping). */
+/* Hurra always presents a mouse and a keyboard to the output PC and takes
+ * software input for both; it has no controller support. */
+static int fv_has_device(ferrum_dev_t dev, void *user) {
+    (void)user;
+    return dev != FERRUM_DEV_CONTROLLER;
+}
+
+/* km.move: apply ferrum.move_multiplier with carried remainders (spec "Move
+ * Multiplier"), record for catch_xy, then hand to the sink. */
 static void fv_move(int32_t x, int32_t y, void *user) {
     vcom_t *v = (vcom_t *)user;
-    v->sink->move(v->sink, x, y);
+    uint32_t mult = v->tweak[FERRUM_TWEAK_MOVE_MULTIPLIER];
+    int32_t ox = x, oy = y;
+    if (mult != FERRUM_DEC_ONE) {
+        int64_t ax = v->carry_x + (int64_t)x * mult;
+        int64_t ay = v->carry_y + (int64_t)y * mult;
+        ox = (int32_t)(ax / FERRUM_DEC_ONE);
+        oy = (int32_t)(ay / FERRUM_DEC_ONE);
+        v->carry_x = ax - (int64_t)ox * FERRUM_DEC_ONE;
+        v->carry_y = ay - (int64_t)oy * FERRUM_DEC_ONE;
+    }
+    if (ox == 0 && oy == 0) return;   /* (0, 0) after multiplying: not sent */
+    motion_history_add(&v->hist, motion_history_now_ms(), ox, oy, true);
+    v->sink->move(v->sink, ox, oy);
 }
 
-/* Button set: map ferrum mask bit → index, drive sink. */
 static void fv_button_set(uint8_t mask, uint8_t state, void *user) {
     vcom_t *v = (vcom_t *)user;
     int idx = btn_index_for_mask(mask);
@@ -147,13 +219,13 @@ static void fv_button_set(uint8_t mask, uint8_t state, void *user) {
     v->sink->button(v->sink, idx, state);
 }
 
-static void fv_button_get(uint8_t mask, void *user) {
+static int fv_button_get(uint8_t mask, void *user) {
     vcom_t *v = (vcom_t *)user;
     int idx = btn_index_for_mask(mask);
-    if (idx < 0) { ferrum_emit_bool(vcom_write, v, 0); return; }
+    if (idx < 0) return 0;
     bool down = false;
     int rc = hurra_button_get(v->hc, (uint8_t)idx, &down, v->timeout_ms);
-    ferrum_emit_bool(vcom_write, v, (rc == 0 && down) ? 1 : 0);
+    return rc == 0 && down;
 }
 
 /* Click: no sink verb for click; call hurra directly (1-based button). */
@@ -162,32 +234,38 @@ static void fv_click(uint8_t button_0based, void *user) {
     (void)hurra_click(v->hc, (uint8_t)(button_0based + 1), 1, 0);
 }
 
-/* Wheel: route through sink. */
 static void fv_wheel(int32_t n, void *user) {
     vcom_t *v = (vcom_t *)user;
     v->sink->wheel(v->sink, n);
 }
 
-static void fv_lock_set(const char *name, uint8_t state, void *user) {
+/* Locks map onto the firmware's physical-input mask, which works on both
+ * firmware lines and covers the wheel. It masks whole axes only, so the
+ * directional forms (lock_mx+ etc.) cannot be set; reading one reports the
+ * whole-axis lock, which is what the device is doing. */
+static void fv_lock_set(ferrum_lock_t which, ferrum_dir_t dir, uint8_t state,
+                        void *user) {
     vcom_t *v = (vcom_t *)user;
-    int s = state ? 1 : 0;
-    (void)hurra_lock(v->hc, name, &s, v->timeout_ms);
+    if (dir != FERRUM_DIR_BOTH) return;
+    uint8_t bit = (uint8_t)(1u << which);
+    if (state) v->mouse_locks |= bit;
+    else       v->mouse_locks &= (uint8_t)~bit;
+    (void)hurra_phys_mask(v->hc, HURRA_MASK_MOUSE, mask_code_for_lock(which),
+                          state ? 1 : 0);
 }
 
-static void fv_lock_get(const char *name, void *user) {
+static int fv_lock_get(ferrum_lock_t which, ferrum_dir_t dir, void *user) {
     vcom_t *v = (vcom_t *)user;
-    int s = -1;
-    int rc = hurra_lock(v->hc, name, &s, v->timeout_ms);
-    ferrum_emit_bool(vcom_write, v, (rc == 0 && s) ? 1 : 0);
+    (void)dir;
+    return (v->mouse_locks >> which) & 1u;
 }
 
-static void fv_catch_xy(uint32_t dur_ms, void *user) {
+/* km.catch_xy: sum the recorded input over the last dur_ms and reply at
+ * once. Physical input comes from the CB_PHYS stream. */
+static void fv_catch_xy(uint32_t dur_ms, bool include_sw,
+                        int32_t *x, int32_t *y, void *user) {
     vcom_t *v = (vcom_t *)user;
-    if (dur_ms > 1000) dur_ms = 1000;
-    int32_t dx = 0, dy = 0;
-    int rc = hurra_catch_xy(v->hc, (uint16_t)dur_ms, &dx, &dy);
-    if (rc != 0) { dx = 0; dy = 0; }
-    ferrum_emit_pair(vcom_write, v, dx, dy);
+    motion_history_sum(&v->hist, motion_history_now_ms(), dur_ms, include_sw, x, y);
 }
 
 static void fv_kb_down(uint8_t hid, void *user) {
@@ -210,35 +288,34 @@ static void fv_kb_multi(int op, const uint8_t *keys, size_t n, void *user) {
     }
 }
 
-static void fv_kb_isdown(uint8_t hid, void *user) {
+static int fv_kb_isdown(uint8_t hid, void *user) {
     vcom_t *v = (vcom_t *)user;
-    bool out = false;
-    int rc = hurra_kb_isdown(v->hc, hid, &out, v->timeout_ms);
-    ferrum_emit_bool(vcom_write, v, (rc == 0 && out) ? 1 : 0);
+    bool down = false;
+    int rc = hurra_kb_isdown(v->hc, hid, &down, v->timeout_ms);
+    return rc == 0 && down;
 }
 
 static void fv_kb_mask_set(uint8_t hid, uint8_t state, void *user) {
     vcom_t *v = (vcom_t *)user;
+    bit_put(v->key_masks, hid, state != 0);
     (void)hurra_kb_mask(v->hc, hid, state);
 }
 
-static void fv_kb_mask_get(uint8_t hid, void *user) {
-    /* Ferrum returns 0 for the read path (no real getter). */
-    (void)hid;
+static int fv_kb_mask_get(uint8_t hid, void *user) {
     vcom_t *v = (vcom_t *)user;
-    ferrum_emit_bool(vcom_write, v, 0);
+    return bit_get(v->key_masks, hid);
 }
 
-/* Init: no sink verb; call hurra directly. */
+/* km.init clears keyboard masks. The firmware's INIT also clears the mouse
+ * locks (and any injected buttons/keys), so put the locks back. */
 static void fv_init(void *user) {
     vcom_t *v = (vcom_t *)user;
     (void)hurra_init_remote(v->hc);
-}
-
-static void fv_baud(uint32_t baud, void *user) {
-    vcom_t *v = (vcom_t *)user;
-    /* Tells firmware to switch baud; bridge serial link stays at current rate. */
-    (void)hurra_set_baud(v->hc, baud, v->timeout_ms);
+    memset(v->key_masks, 0, sizeof v->key_masks);
+    for (int w = 0; w < FERRUM_LOCK__COUNT; w++)
+        if (v->mouse_locks & (1u << w))
+            (void)hurra_phys_mask(v->hc, HURRA_MASK_MOUSE,
+                                  mask_code_for_lock((ferrum_lock_t)w), 1);
 }
 
 static void fv_human(uint32_t level, void *user) {
@@ -246,33 +323,18 @@ static void fv_human(uint32_t level, void *user) {
     (void)hurra_human(v->hc, (uint8_t)level);
 }
 
-/* CB toggles: track local enable state and propagate to firmware. */
-static void fv_cb_buttons_set(uint8_t enable, void *user) {
+/* API Tweaks. Only the move multiplier changes behavior here (applied in
+ * fv_move); the others are kept so they read back as set. */
+static void fv_tweak_set(ferrum_tweak_t which, uint32_t value, void *user) {
     vcom_t *v = (vcom_t *)user;
-    v->cb_buttons_enabled = enable != 0;
-    (void)hurra_cb_buttons(v->hc, v->cb_buttons_enabled ? 1 : 0);
+    if ((unsigned)which >= 4u) return;
+    v->tweak[which] = value;
+    if (which == FERRUM_TWEAK_MOVE_MULTIPLIER) v->carry_x = v->carry_y = 0;
 }
-static void fv_cb_buttons_get(void *user) {
+
+static uint32_t fv_tweak_get(ferrum_tweak_t which, void *user) {
     vcom_t *v = (vcom_t *)user;
-    ferrum_emit_bool(vcom_write, v, v->cb_buttons_enabled ? 1 : 0);
-}
-static void fv_cb_axes_set(uint8_t enable, void *user) {
-    vcom_t *v = (vcom_t *)user;
-    v->cb_axes_enabled = enable != 0;
-    (void)hurra_cb_axes(v->hc, v->cb_axes_enabled ? 1 : 0);
-}
-static void fv_cb_axes_get(void *user) {
-    vcom_t *v = (vcom_t *)user;
-    ferrum_emit_bool(vcom_write, v, v->cb_axes_enabled ? 1 : 0);
-}
-static void fv_cb_keys_set(uint8_t enable, void *user) {
-    vcom_t *v = (vcom_t *)user;
-    v->cb_keys_enabled = enable != 0;
-    (void)hurra_cb_keys(v->hc, v->cb_keys_enabled ? 1 : 0);
-}
-static void fv_cb_keys_get(void *user) {
-    vcom_t *v = (vcom_t *)user;
-    ferrum_emit_bool(vcom_write, v, v->cb_keys_enabled ? 1 : 0);
+    return (unsigned)which < 4u ? v->tweak[which] : 0u;
 }
 
 /* ── frontend_t vtable functions ───────────────────────────────────────── */
@@ -296,6 +358,10 @@ static int vcom_poll(frontend_t *fe) {
 static void vcom_close(frontend_t *fe) {
     vcom_t *v = (vcom_t *)fe->impl;
     if (!v) return;
+    (void)hurra_on_telemetry(v->hc, HURRA_TYPE_TLM_PHYS_AXIS,    NULL, NULL);
+    (void)hurra_on_telemetry(v->hc, HURRA_TYPE_TLM_PHYS_BUTTONS, NULL, NULL);
+    (void)hurra_on_telemetry(v->hc, HURRA_TYPE_TLM_PHYS_KB,      NULL, NULL);
+    (void)hurra_cb_phys(v->hc, 0);
     ferrum_parser_destroy(v->parser);
     vp_close(v->vp);
     free(v);
@@ -329,33 +395,37 @@ int frontend_vcom_open(frontend_t *out, input_sink_t *sink,
         return -1;
     }
 
+    v->tweak[FERRUM_TWEAK_MOVE_MULTIPLIER] = FERRUM_DEC_ONE;
+    motion_history_init(&v->hist);
+
     ferrum_callbacks_t cbs;
     memset(&cbs, 0, sizeof(cbs));
-    cbs.on_version        = fv_version;
-    cbs.on_move           = fv_move;
-    cbs.on_button_set     = fv_button_set;
-    cbs.on_button_get     = fv_button_get;
-    cbs.on_click          = fv_click;
-    cbs.on_wheel          = fv_wheel;
-    cbs.on_lock_set       = fv_lock_set;
-    cbs.on_lock_get       = fv_lock_get;
-    cbs.on_catch_xy       = fv_catch_xy;
-    cbs.on_kb_down        = fv_kb_down;
-    cbs.on_kb_up          = fv_kb_up;
-    cbs.on_kb_press       = fv_kb_press;
-    cbs.on_kb_multi       = fv_kb_multi;
-    cbs.on_kb_isdown      = fv_kb_isdown;
-    cbs.on_kb_mask_set    = fv_kb_mask_set;
-    cbs.on_kb_mask_get    = fv_kb_mask_get;
-    cbs.on_init           = fv_init;
-    cbs.on_baud           = fv_baud;
-    cbs.on_human          = fv_human;
-    cbs.on_cb_buttons_set = fv_cb_buttons_set;
-    cbs.on_cb_buttons_get = fv_cb_buttons_get;
-    cbs.on_cb_axes_set    = fv_cb_axes_set;
-    cbs.on_cb_axes_get    = fv_cb_axes_get;
-    cbs.on_cb_keys_set    = fv_cb_keys_set;
-    cbs.on_cb_keys_get    = fv_cb_keys_get;
+    cbs.on_version     = fv_version;
+    cbs.on_has_device  = fv_has_device;
+    cbs.on_move        = fv_move;
+    cbs.on_button_set  = fv_button_set;
+    cbs.on_button_get  = fv_button_get;
+    cbs.on_click       = fv_click;
+    cbs.on_wheel       = fv_wheel;
+    cbs.on_lock_set    = fv_lock_set;
+    cbs.on_lock_get    = fv_lock_get;
+    cbs.on_catch_xy    = fv_catch_xy;
+    cbs.on_kb_down     = fv_kb_down;
+    cbs.on_kb_up       = fv_kb_up;
+    cbs.on_kb_press    = fv_kb_press;
+    cbs.on_kb_multi    = fv_kb_multi;
+    cbs.on_kb_isdown   = fv_kb_isdown;
+    cbs.on_kb_mask_set = fv_kb_mask_set;
+    cbs.on_kb_mask_get = fv_kb_mask_get;
+    cbs.on_init        = fv_init;
+    cbs.on_human       = fv_human;
+    cbs.on_tweak_set   = fv_tweak_set;
+    cbs.on_tweak_get   = fv_tweak_get;
+    /* Left NULL, so the session gives the spec's reply for a missing
+     * feature: on_device_id, on_scale_*, on_controller_*, on_output_set,
+     * on_settings_locked, on_serial_*, on_proxy_*. on_baud: Legacy API
+     * only. on_cb_*_set: the session keeps the enables and the physical
+     * stream below is always on. */
 
     v->parser = ferrum_parser_create(&cbs, v);
     if (!v->parser) {
@@ -363,16 +433,15 @@ int frontend_vcom_open(frontend_t *out, input_sink_t *sink,
         free(v);
         return -1;
     }
-
-    /* Install the Software-API reply channel: verbatim echo + ">>> " prompt
-     * around each dispatched line. Same writer the on_* callbacks use, so
-     * echo / value / prompt stay strictly ordered on the PTY. */
     ferrum_parser_set_writer(v->parser, vcom_write, v);
 
-    /* Register telemetry handlers. */
-    (void)hurra_on_telemetry(hc, HURRA_TYPE_TLM_BUTTONS, fv_tlm_buttons, v);
-    (void)hurra_on_telemetry(hc, HURRA_TYPE_TLM_AXIS,    fv_tlm_axis,    v);
-    (void)hurra_on_telemetry(hc, HURRA_TYPE_TLM_KB,      fv_tlm_kb,      v);
+    /* Physical-only telemetry feeds km.buttons/axes/keys and km.catch_xy;
+     * catch_xy needs history from before it is called, so the stream stays
+     * on while the frontend is open. */
+    (void)hurra_on_telemetry(hc, HURRA_TYPE_TLM_PHYS_AXIS,    fv_tlm_phys_axis,    v);
+    (void)hurra_on_telemetry(hc, HURRA_TYPE_TLM_PHYS_BUTTONS, fv_tlm_phys_buttons, v);
+    (void)hurra_on_telemetry(hc, HURRA_TYPE_TLM_PHYS_KB,      fv_tlm_phys_kb,      v);
+    (void)hurra_cb_phys(hc, 1);
 
     out->impl     = v;
     out->poll     = vcom_poll;

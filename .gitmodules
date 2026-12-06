@@ -1,0 +1,3 @@
+[submodule "vendor/ferrum-parser"]
+	path = vendor/ferrum-parser
+	url = https://github.com/VoltCyclone/ferrum-parser.git
